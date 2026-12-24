@@ -7610,8 +7610,11 @@
   function rebuild(root, ...children) {
     const all = () => Array.from(root.querySelectorAll("button, input, select"));
     const at = all().indexOf(document.activeElement);
+    const body = root.closest(".sheetbody");
+    const top = body?.scrollTop ?? 0;
     root.replaceChildren(...children);
-    if (at >= 0) all()[at]?.focus();
+    if (at >= 0) all()[at]?.focus({ preventScroll: true });
+    if (body) body.scrollTop = top;
   }
   var Sheets = class {
     constructor(session, stageLayout, openClimb, canShare, shareChanged) {
@@ -7646,6 +7649,12 @@
       };
     }
     partMsg = "";
+    /** A slider in the settings: replacing it under the finger would end the drag. */
+    held = false;
+    sliding = false;
+    missed = false;
+    /** The time signature last shown, kept in place while the song is loaded again. */
+    meter = null;
     render() {
       if (dialog("dSections").open) this.renderSections();
       if (dialog("dSettings").open) this.renderSettings();
@@ -7803,10 +7812,44 @@
     }
     /* ---------- Settings ---------- */
     openSettings() {
+      this.held = this.missed = false;
       this.renderSettings();
       dialog("dSettings").showModal();
     }
+    /** A slider shows its own value, so moving it redraws nothing. */
+    settingsSlider(label, value, min, max, show, save) {
+      const field = slider(label, value, min, max, 5, show, (v) => {
+        this.sliding = true;
+        try {
+          save(v);
+        } finally {
+          this.sliding = false;
+        }
+      });
+      field.addEventListener("pointerdown", (e) => {
+        const input = e.target;
+        if (!(input instanceof HTMLInputElement)) return;
+        this.held = true;
+        const before = input.value;
+        const gone = new AbortController();
+        const release = (end) => {
+          if (end.pointerId !== e.pointerId) return;
+          gone.abort();
+          this.held = false;
+          if (end.type === "pointercancel" && input.value !== before) {
+            input.value = before;
+            input.dispatchEvent(new Event("input"));
+          }
+          if (this.missed) this.renderSettings();
+        };
+        for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, release, { signal: gone.signal });
+      });
+      return field;
+    }
     renderSettings() {
+      if (this.sliding) return;
+      this.missed = this.held;
+      if (this.held) return;
       const s = this.session;
       const p = s.prefs;
       const set = (change) => {
@@ -7816,6 +7859,9 @@
       const onOff = (label, value, change) => seg(label, value, [[false, t("off")], [true, t("on")]], change);
       const song = s.song;
       const map = song?.map;
+      if (song && map?.found) this.meter = { bpb: map.bpb, two: map.bpb === 2 || mainMeter(song.analysis) === 2 };
+      else if (song || s.status.kind === "error") this.meter = null;
+      const meter = this.meter;
       rebuild(
         $("settingsBody"),
         seg(t("language"), p.lang, [["en", "English"], ["hu", "Magyar"]], (lang2) => {
@@ -7845,8 +7891,8 @@
         h("h3", {}, t("metronome")),
         seg(t("subdivision"), p.sub, [[1, "1"], [2, "2"], [3, "3"], [4, "4"]], (sub) => set({ sub })),
         onOff(t("accent"), p.accent, (accent) => set({ accent })),
-        slider(t("clickVolume"), Math.round(p.volume * 100), 0, 100, 5, (v) => `${v}%`, (v) => s.setPrefs({ volume: v / 100 })),
-        slider(t("clickTiming"), p.offset, -150, 150, 5, (v) => t("ms", v > 0 ? `+${v}` : v), (offset) => s.setPrefs({ offset })),
+        this.settingsSlider(t("clickVolume"), Math.round(p.volume * 100), 0, 100, (v) => `${v}%`, (v) => s.setPrefs({ volume: v / 100 })),
+        this.settingsSlider(t("clickTiming"), p.offset, -150, 150, (v) => t("ms", v > 0 ? `+${v}` : v), (offset) => s.setPrefs({ offset })),
         h("p", { class: "note" }, t("clickTimingHint")),
         seg(
           t("countInLength"),
@@ -7855,14 +7901,15 @@
           (countBars) => set({ countBars, countIn: p.countIn ? countBars : 0 })
         ),
         onOff(t("countEvery"), p.countEvery, (countEvery) => set({ countEvery, countIn: countEvery ? p.countBars : p.countIn })),
-        ...song && map?.found ? [
-          seg(t("timeSig"), map.bpb, [
+        ...meter ? [
+          seg(t("timeSig"), meter.bpb, [
             // Two beats to the bar is offered only where the song was heard that way.
-            ...map.bpb === 2 || mainMeter(song.analysis) === 2 ? [[2, "2/4"]] : [],
+            ...meter.two ? [[2, "2/4"]] : [],
             [3, "3/4"],
             [4, "4/4"],
             [6, "6/8"]
           ], (bpb) => {
+            if (!song) return;
             s.setFixes(setBpbOf(song.fixes, bpb, song.analysis));
             this.renderSettings();
           })
